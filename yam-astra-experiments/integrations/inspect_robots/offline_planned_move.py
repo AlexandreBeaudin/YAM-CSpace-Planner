@@ -45,7 +45,7 @@ def verify():
         astra_requests=0, actual_above_block_validated=False,
         missing_pieces=[
             'Grounded pink-block and paper-X poses/table plane in right_base, with grasp_site-to-physical-gripper registration; no camera-to-base transform or equivalent measured target is supplied.',
-            'Trusted continuous swept-path checker covering table, objects, fixtures, stationary left arm, gripper/cables and tracking uncertainty; main() installs no path_clearance_check.'],
+            'Trusted continuous swept-path checker covering table, objects, fixtures, stationary left arm, gripper/cables and tracking uncertainty.'],
         current_setup_rejection=unavailable,
         synthetic_contract=dict(goal_calls=1, clearance='synthetic True fixture, not physical validation',
             planner='actual local YAM Pro/linear-4310 MuJoCo IK and quintic trajectory',

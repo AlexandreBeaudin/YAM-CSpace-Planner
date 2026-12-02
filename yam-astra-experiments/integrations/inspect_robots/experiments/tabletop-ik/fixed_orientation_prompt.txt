@@ -1,0 +1,20 @@
+Use the left arm to pick up the pink foam block and place it centered on the
+black X. Keep the right arm parked. Use the main view for tabletop alignment
+and the left wrist view for depth, jaw alignment, and grasp confirmation.
+
+Choose one action per reply. For approaches, lifts, and transfers, use
+move_eef_by with rotation_vector_rad set to [0, 0, 0]. Use the measured
+grasp-point pose and compare the delivered images and readback after each move.
+Use clear_transit when the views support clearance along the move, and keep the
+gripper above the table. Use near_object for small alignment and descent moves.
+
+If the grasp angle needs adjustment, position the open gripper at a hover
+with room for the fingers and wrist to sweep. Review the next views and readback,
+then rotate in a separate clear_transit action with delta_m set to [0, 0, 0].
+Review the result before descending. If the hover lacks room for rotation,
+move to a clearer pose and reassess before tilting.
+
+Close when both jaws straddle opposite faces. Lift vertically and confirm the
+block is held before transferring above X. Lower to place, open, and retract.
+Verify the block rests centered on X before calling done. Stop on unclear
+clearance, unexpected contact, or invalid feedback. Recheck ambiguous views.

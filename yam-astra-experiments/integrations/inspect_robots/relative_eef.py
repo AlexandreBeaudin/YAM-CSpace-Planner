@@ -11,9 +11,13 @@ MOVE_LIMITS = {
     'near_object': (.05, .25),
     'clear_transit': (.20, 1.0),
 }
+MAX_APPROACH_ORIENTATION_DRIFT = 2 * np.sqrt(2) * np.sin(np.deg2rad(.5))  # 1 degree in matrix norm.
+MAX_TILT_POSITION_DRIFT_M = .002
 
 
 def relative_tools(arm, max_steps):
+    fixed_orientation = arm.fixed_orientation_approach
+
     def execute(args, observation, *, gripper=False):
         arm.check()
         try:
@@ -34,11 +38,18 @@ def relative_tools(arm, max_steps):
                 max_translation, max_rotation = MOVE_LIMITS[phase]
                 delta = checked_vector(args['delta_m'], (3,))
                 rotation_delta = checked_vector(args['rotation_vector_rad'], (3,))
+                distance = np.linalg.norm(delta)
                 angle = np.linalg.norm(rotation_delta)
-                if np.linalg.norm(delta) > max_translation + 1e-9 or angle > max_rotation + 1e-9:
+                if distance > max_translation + 1e-9 or angle > max_rotation + 1e-9:
                     raise ValueError(f'{phase} allows up to {max_translation:g} m translation and '
                                      f'{max_rotation:g} rad rotation per call')
-                position, rotation = arm.pose_planner.fk(measured)
+                if fixed_orientation:
+                    if bool(distance) == bool(angle):
+                        raise ValueError('request either a translation or an in-place rotation; observe between them')
+                    if angle and phase != 'clear_transit':
+                        raise ValueError('in-place rotation requires clear_transit with visible swept clearance')
+                position, measured_rotation = arm.pose_planner.fk(measured)
+                rotation = measured_rotation
                 if angle:
                     x, y, z = rotation_delta / angle
                     cross = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
@@ -47,6 +58,13 @@ def relative_tools(arm, max_steps):
             points = trajectory(start, target)
             if arm.t + len(points) > max_steps:
                 raise ValueError('move exceeds the remaining step budget')
+            if fixed_orientation and not gripper:
+                for waypoint in np.vstack((start, points)):
+                    point, orientation = arm.pose_planner.fk(waypoint)
+                    if angle and np.linalg.norm(point - position) > MAX_TILT_POSITION_DRIFT_M:
+                        raise ValueError('in-place rotation would shift the grasp point by more than 2 mm')
+                    if not angle and np.linalg.norm(orientation - measured_rotation) > MAX_APPROACH_ORIENTATION_DRIFT:
+                        raise ValueError('translation would change the grasp orientation by more than 1 degree')
             if rejection := arm.pre_check(points):
                 raise ValueError(rejection)
         except (KeyError, TypeError, ValueError, np.linalg.LinAlgError) as exc:
@@ -60,6 +78,16 @@ def relative_tools(arm, max_steps):
                           note=f'Executing over {len(points)} steps. Check the new view and readback.')
 
     vector = {'type': 'array', 'items': {'type': 'number'}, 'minItems': 3, 'maxItems': 3}
+    axes_description = 'Both vectors use the left arm base axes in XYZ order. Positive Z raises the tool. '
+    motion_description = ('Translate and rotate the grasp point relative to its measured pose. '
+                          + axes_description + 'Use rotation_vector_rad = [0,0,0] to keep orientation. ')
+    phase_description = 'clear_transit allows 0.20 m and 1.0 rad. near_object is the default and allows 0.05 m and 0.25 rad.'
+    if fixed_orientation:
+        motion_description = ('Move the grasp point relative to its measured pose. ' + axes_description
+                              + 'Translate with rotation_vector_rad = [0,0,0]. After reviewing the new views '
+                              'and readback, tilt with delta_m = [0,0,0] in clear_transit with visible swept clearance. ')
+        phase_description = ('clear_transit allows 0.20 m translation or 1.0 rad rotation. '
+                             'near_object is the default and allows 0.05 m translation.')
 
     def tool(name, description, properties, *, gripper=False, optional=()):
         properties = {**properties, 'note': {'type': 'string'}}
@@ -70,16 +98,13 @@ def relative_tools(arm, max_steps):
             lambda args, obs: execute(args, obs, gripper=gripper), 'control')
 
     return ToolLibrary([
-        tool('move_eef_by', 'Translate and rotate the grasp point relative to its measured pose. '
-             'Both vectors use the left arm base axes in XYZ order. Positive Z raises the tool. '
-             'Use rotation_vector_rad = [0,0,0] to keep orientation. The vector direction is the '
+        tool('move_eef_by', f'{motion_description}The vector direction is the '
              'right-hand rotation axis and its length is the angle. '
              'Use clear_transit only when the views show free space along the move. '
              'Use near_object for descent, final alignment, or work close to the table or block.',
              {'delta_m': vector, 'rotation_vector_rad': vector,
               'phase': {'type': 'string', 'enum': list(MOVE_LIMITS),
-                        'description': 'clear_transit allows 0.20 m and 1.0 rad. near_object is the default '
-                                       'and allows 0.05 m and 0.25 rad.'}}, optional=('phase',)),
+                        'description': phase_description}}, optional=('phase',)),
         tool('set_gripper', 'Set gripper opening independently. 1 is open and 0 is closed.',
              {'opening': {'type': 'number', 'minimum': 0, 'maximum': 1}}, gripper=True),
     ])

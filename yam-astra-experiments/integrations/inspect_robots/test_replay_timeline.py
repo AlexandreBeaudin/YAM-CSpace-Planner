@@ -48,6 +48,15 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual(p['decisions'][0]['images']['right'],'right.jpg')
         self.assertEqual(build_timeline({})['right'],[])
 
+    def test_spectator_frames_are_a_separate_optional_playback_stream(self):
+        data = self.fixture()
+        data['frames'].append(dict(camera='spectator', source='preview_recording', time_s=.4,
+                                   image='side.jpg', sha256='side'))
+        timeline = build_timeline(data)
+        self.assertEqual(timeline['spectator'], [{'time_s': .4, 'image': 'side.jpg'}])
+        self.assertEqual(timeline['decisions'][0]['images'], {'main': 'observed.jpg', 'right': 'right.jpg'})
+        self.assertEqual(build_timeline(self.fixture())['spectator'], [])
+
     def test_failed_call_does_not_steal_next_response(self):
         d=self.fixture()
         d['calls'].reverse()

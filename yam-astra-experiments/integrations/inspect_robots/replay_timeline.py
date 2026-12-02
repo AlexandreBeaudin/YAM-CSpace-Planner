@@ -108,5 +108,7 @@ def build_timeline(data, *, title=None, harness_label='Inspect Robots', metadata
                        if f.get('camera') == 'right' and f.get('source') == 'preview_recording'],
                 left=[dict(time_s=f['time_s'], image=f.get('image')) for f in frames
                       if active_arm == 'left' and f.get('camera') == 'left' and f.get('source') == 'preview_recording'],
+                spectator=[dict(time_s=f['time_s'], image=f.get('image')) for f in frames
+                           if f.get('camera') == 'spectator' and f.get('source') == 'preview_recording'],
                 decisions=decisions, models=models, tools=tools, motion=motion,
                 timing_note='Receipt timestamps; exposure times unknown. Tools show inferred execution envelopes. Motion shows recorded dispatch-to-step-end intervals.')

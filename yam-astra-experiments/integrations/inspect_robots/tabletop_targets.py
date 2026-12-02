@@ -122,7 +122,7 @@ def undistort_pixel(xy, coefficients):
     raise ValueError("pixel distortion inversion did not converge")
 
 
-def project_targets(calibration, pixels, size, *, jaw_line=None):
+def tabletop_projection(calibration, size, *, minimum_camera_height=0.):
     side = calibration.get("arm_side", "right")
     if side not in {"left", "right"}:
         raise ValueError("arm_side must be left or right")
@@ -144,14 +144,13 @@ def project_targets(calibration, pixels, size, *, jaw_line=None):
     if not np.isclose(np.linalg.norm(normal), 1, atol=1e-5):
         raise ValueError(f"table_normal_{base} must be a unit vector pointing above the table")
     table_point = checked_vector(calibration[f"table_point_{base}_m"], (3,))
-    block_height, hover = checked_vector(
-        [calibration["block_height_m"], calibration["hover_clearance_m"]], (2,))
-    if min(block_height, hover) <= 0 or normal @ (origin - table_point) <= block_height:
-        raise ValueError("invalid table side, block height or hover clearance")
-    if not pixels or not set(pixels) <= set(LABELS):
-        raise ValueError("expected a block_top or x_center pixel")
+    camera_height = float(normal @ (origin - table_point))
+    if camera_height <= minimum_camera_height:
+        raise ValueError("camera must be above the target plane")
 
     def project(hit, height, label):
+        if not np.isfinite(height) or not 0 <= height < camera_height:
+            raise ValueError(f"{label} height must lie between the table and the camera")
         if hit is None:
             raise ValueError(f"{label} is unavailable in the main image")
         if not isinstance(hit, dict) or set(hit) != {"u", "v"}:
@@ -167,8 +166,20 @@ def project_targets(calibration, pixels, size, *, jaw_line=None):
         projection = normal @ ray
         if projection >= -1e-6:
             raise ValueError(f"{label} ray does not point toward the table")
-        distance = (normal @ (table_point - origin) + height) / projection
+        distance = (height - camera_height) / projection
         return origin + distance * ray
+
+    return base, normal, project
+
+
+def project_targets(calibration, pixels, size, *, jaw_line=None):
+    block_height, hover = checked_vector(
+        [calibration["block_height_m"], calibration["hover_clearance_m"]], (2,))
+    if min(block_height, hover) <= 0:
+        raise ValueError("invalid block height or hover clearance")
+    base, normal, project = tabletop_projection(calibration, size, minimum_camera_height=block_height)
+    if not pixels or not set(pixels) <= set(LABELS):
+        raise ValueError("expected a block_top or x_center pixel")
 
     targets = {"frame": base}
     for label, hit in pixels.items():

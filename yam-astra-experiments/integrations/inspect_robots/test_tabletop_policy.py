@@ -14,7 +14,7 @@ import httpx
 from demo import offline_only
 from inspect_robots import Scene
 from planned_motion import PosePlanner
-from tabletop_targets import project_targets, top_down_grasp_rotation
+from tabletop_targets import project_targets, tabletop_projection, top_down_grasp_rotation
 from test_astra_run import FakePreview, FakeRobot
 
 
@@ -136,6 +136,66 @@ class TabletopPolicyTests(unittest.TestCase):
             self.assertAlmostEqual(abort['joint_errors_rad'][2], .081)
             self.assertEqual(abort['motor_feedback'], feedback)
 
+    def test_fixed_orientation_approach_observes_between_translation_and_tilt(self):
+        fixture, robot, _ = synthetic_station(None, side='left')
+        arm = run.StationArm(robot, fixture.preview, {'joint_limits': [[-3., 3.]] * 14},
+                             simulated=True, task_id='tabletop-relative',
+                             pose_planner=fixture.tabletop.planner, fixed_orientation_approach=True)
+        spec = run.task_configuration('tabletop-relative', fixed_orientation_approach=True)
+        observation = arm.reset(Scene(id='fixed-orientation', instruction='Use left arm'))
+        position, orientation = arm.pose_planner.fk(arm.last)
+        delta = [.04, 0., .03]
+        tilt = [0., .10, 0.]
+        zero = [0., 0., 0.]
+        moves = [(delta, zero), (zero, tilt)]
+        library = run.relative_tools(arm, run.MAX_STEPS)
+        mixed = library.execute('move_eef_by', json.dumps(dict(
+            delta_m=delta, rotation_vector_rad=tilt, phase='clear_transit', note='Synthetic')), observation)
+        self.assertIn('either a translation or an in-place rotation', mixed.error)
+        near = library.execute('move_eef_by', json.dumps(dict(
+            delta_m=zero, rotation_vector_rad=tilt, phase='near_object', note='Synthetic')), observation)
+        self.assertIn('rotation requires clear_transit', near.error)
+        self.assertFalse(robot.commands)
+        self.assertFalse(arm._approved_path)
+
+        decision_steps = []
+
+        def respond(request):
+            body = json.loads(request.content)
+            tool = next(item for item in body['tools'] if item['name'] == 'move_eef_by')
+            self.assertIn('After reviewing the new views', tool['description'])
+            self.assertIn(spec['prompt'].read_text().strip(), body['input'][0]['content'])
+            decision = next(event for event in reversed(arm.events) if event['kind'] == 'decision_observation')
+            turn = len(decision_steps)
+            decision_steps.append(decision['step'])
+            if turn < len(moves):
+                translation, rotation = moves[turn]
+                name, args = 'move_eef_by', dict(delta_m=translation, rotation_vector_rad=rotation,
+                                                phase='clear_transit', note='Synthetic clear path')
+            else:
+                name, args = 'done', dict(summary='Synthetic approach complete')
+            return httpx.Response(200, json={'status': 'completed', 'output': [{
+                'type': 'function_call', 'call_id': str(turn), 'name': name, 'arguments': json.dumps(args)}]})
+
+        policy = run.make_policy(run.GatewayTransport(httpx.MockTransport(respond)), arm.pre_check,
+                                 station=arm, env={'RHOS_API_KEY': 'offline-placeholder'}, prompt_path=spec['prompt'])
+        with tempfile.TemporaryDirectory() as output, offline_only(), patch.object(run.time, 'sleep'):
+            log = run.execute(policy, arm, Path(output), task_spec=spec)
+        self.assertEqual(log.status, 'success')
+        plans = [event for event in arm.events if event['kind'] == 'relative_eef_plan']
+        self.assertEqual(len(plans), 2)
+        translation_end = len(plans[0]['waypoints'])
+        self.assertEqual(decision_steps, [0, translation_end, len(robot.commands)])
+        np.testing.assert_array_equal(plans[1]['measured_start'], robot.commands[translation_end - 1][:7])
+        path = [arm.pose_planner.fk(command[:7]) for command in robot.commands]
+        np.testing.assert_allclose(path[translation_end - 1][0] - position, delta, atol=.0005)
+        self.assertLess(max(np.linalg.norm(rotation - orientation) for _, rotation in path[:translation_end]), .025)
+        tilt_start, tilt_orientation = path[translation_end - 1]
+        self.assertLess(max(np.linalg.norm(point - tilt_start) for point, _ in path[translation_end:]), .002)
+        self.assertAlmostEqual(np.linalg.norm(path[-1][1] - tilt_orientation),
+                               2 * np.sqrt(2) * np.sin(.10 / 2), delta=.002)
+        self.assertTrue(all(np.array_equal(command[7:], arm.initial[7:]) for command in robot.commands))
+
     def test_left_arm_path_uses_left_feedback_and_keeps_right_parked(self):
         def check(path, context, observation):
             self.assertEqual(context['active_arm'], 'left')
@@ -161,6 +221,82 @@ class TabletopPolicyTests(unittest.TestCase):
         robot.joints[7] += .06
         with self.assertRaisesRegex(RuntimeError, 'right arm/gripper drifted'):
             arm.measured_feedback()
+
+    def test_generic_pose_tools_complete_synthetic_pick_and_place(self):
+        fixture, robot, _ = synthetic_station(None, side='left')
+        calibration = fixture.tabletop.calibration
+        planner = fixture.tabletop.planner
+        projection = tabletop_projection(calibration, (640, 480))
+        checked = []
+        allow = False
+
+        def check(path, context, observation):
+            self.assertEqual(context['active_arm'], 'left')
+            self.assertFalse(path.flags.writeable)
+            np.testing.assert_array_equal(path[-1], context['target_joints'])
+            np.testing.assert_array_equal(observation.state['joint_pos'], context['measured_joints'])
+            if allow:
+                checked.append((context['action'], len(path) - 1))
+            return allow
+
+        arm = run.StationArm(robot, fixture.preview, {'joint_limits': [[-3., 3.]] * 14}, simulated=True,
+                             task_id='tabletop-pose', pose_planner=planner, pose_projection=projection,
+                             path_clearance_check=check)
+        spec = run.task_configuration('tabletop-pose', 'left')
+        observation = arm.reset(Scene(id='pose-test', instruction='Place block on X'))
+        base = 'left_base'
+        camera = np.asarray(calibration[f'{base}_T_main_optical'])
+        table_height = calibration[f'table_point_{base}_m'][2]
+        fx, fy, cx, cy = calibration['main_intrinsics_px']
+        _, rotation = planner.fk(arm.last)
+        yaw = float(np.arctan2(rotation[1, 1], rotation[0, 1]))
+
+        def move(x_offset, height):
+            target = np.array([camera[0, 3] + x_offset, camera[1, 3], table_height + height])
+            x, y, z = camera[:3, :3].T @ (target - camera[:3, 3])
+            args = dict(u=(fx * x / z + cx) / 639, v=(fy * y / z + cy) / 479,
+                        height_m=height, yaw_rad=yaw, note='Synthetic target')
+            return 'move_gripper_to_pose', args, target
+
+        actions = [move(0., .06), move(0., .015),
+                   ('set_gripper', dict(opening=0., note='Synthetic pickup'), 0.),
+                   move(0., .06), move(.022, .06), move(.022, .017),
+                   ('set_gripper', dict(opening=1., note='Synthetic release'), 1.), move(.022, .06)]
+        name, args, _ = actions[0]
+        result = run.goal_tools(arm).execute(name, json.dumps(args), observation)
+        self.assertIn('whole-path clearance check rejected', result.error)
+        self.assertFalse(arm._approved_path)
+        self.assertFalse(robot.commands)
+        allow = True
+        calls = []
+
+        def respond(request):
+            body = json.loads(request.content)
+            names = {tool['name'] for tool in body['tools']}
+            self.assertTrue({'move_gripper_to_pose', 'set_gripper'} <= names)
+            self.assertFalse({'move_joints', 'move_above_block', 'grasp', 'place', 'sleep'} & names)
+            turn = len(calls)
+            if turn:
+                kind, _, target = actions[turn - 1]
+                if kind == 'set_gripper':
+                    self.assertAlmostEqual(robot.joints[6], target)
+                else:
+                    position, _ = planner.fk(robot.joints[:7])
+                    np.testing.assert_allclose(position, target, atol=.0005)
+            calls.append(turn)
+            name, args, _ = actions[turn] if turn < len(actions) else ('done', {'summary': 'Synthetic placement'}, None)
+            return httpx.Response(200, json={'status': 'completed', 'output': [{
+                'type': 'function_call', 'call_id': str(turn), 'name': name, 'arguments': json.dumps(args)}]})
+
+        policy = run.make_policy(run.GatewayTransport(httpx.MockTransport(respond)), arm.pre_check,
+                                 station=arm, env={'RHOS_API_KEY': 'offline-placeholder'}, prompt_path=spec['prompt'])
+        with tempfile.TemporaryDirectory() as output, offline_only(), patch.object(run.time, 'sleep'):
+            log = run.execute(policy, arm, Path(output), task_spec=spec)
+        self.assertEqual(log.status, 'success')
+        self.assertEqual(len(calls), len(actions) + 1)
+        self.assertEqual([name for name, _ in checked], [name for name, _, _ in actions])
+        self.assertEqual(len(robot.commands), sum(count for _, count in checked))
+        self.assertTrue(all(np.array_equal(command[7:], arm.initial[7:]) for command in robot.commands))
 
     def test_decisions_use_new_feedback_after_each_checked_action(self):
         checked = []

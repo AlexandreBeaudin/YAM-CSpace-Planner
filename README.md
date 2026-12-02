@@ -8,7 +8,10 @@ based on commit `1b7160a920a734f7e3fcf16c1a250dd3aa95d55a`.
 
 ## Work from a laptop
 
-Run the mock policy from the repository root with Python 3.
+To run the rendered YAM simulation, start with the
+[laptop setup and RHOS key instructions](yam-cspace-planner/README.md#run-the-yam-pose-simulation-on-a-laptop).
+
+For the original text-only mock, run this from the repository root with Python 3.
 
 ```bash
 python3 yam-cspace-planner/policy_probe.py

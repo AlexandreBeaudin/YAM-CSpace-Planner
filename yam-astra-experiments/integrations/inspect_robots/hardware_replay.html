@@ -19,15 +19,24 @@ main{padding:28px 40px 20px;max-width:1800px}.subtitle{margin-bottom:18px}
 @media(min-width:1700px){.viewport{height:450px}}
 @media(max-width:1100px){main{padding:22px}.body{grid-template-columns:1fr 1fr}.observation-zone{grid-column:1/-1}.observations{grid-template-columns:130px 130px 1fr;max-width:none}.meta{grid-column:auto;display:block}.viewport{height:300px}.phases{margin-top:8px}}
 @media(max-width:700px){.body{grid-template-columns:1fr}.camera-pair{grid-template-columns:1fr}.viewport{height:auto;aspect-ratio:4/3}.observations{grid-template-columns:1fr 1fr}.meta{grid-column:1/-1;display:flex}.tool-card,.message{grid-column:1/-1}.timeline-footer{display:block}.caption{margin-top:8px;text-align:left}}
+.camera-pair.has-spectator{grid-template-columns:repeat(3,minmax(0,1fr))}
+.has-spectator .viewport{height:auto;aspect-ratio:4/3;background:#1d262d}
+.viewport[hidden]{display:none}.spectator-label{background:#342923}
+.experiment{margin:0 0 18px;padding:12px 16px;background:#E8F0ED;border:1px solid #CCDCD6;border-radius:9px;color:var(--ink);font-size:13px;line-height:1.5}
+.experiment strong{display:block;color:var(--teal);font-size:14px}.experiment p{margin:4px 0 0}.experiment .experiment-score{color:var(--teal);font-weight:500}
+@media(max-width:850px){.camera-pair.has-spectator{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:590px){.camera-pair.has-spectator{grid-template-columns:1fr}}
 </style></head><body><main>
-<h1>How the agent controls the robot</h1><p class="subtitle">Recorded tool calls and camera observations, synchronized with the robot</p>
+<h1>How the agent controls the robot</h1><p class="subtitle" id="subtitle">Recorded tool calls and camera observations, synchronized with the robot</p>
+<aside id="experiment" class="experiment" aria-label="Simulation experiment" hidden><strong id="experiment-title"></strong><p id="experiment-setup"></p><p id="experiment-score" class="experiment-score"></p></aside>
+<aside id="transit-experiment" class="experiment" aria-label="Obstacle detour experiment" hidden><strong id="transit-title"></strong><p id="transit-score" class="experiment-score"></p></aside>
 <div class="body"><section class="left"><div class="subheader"><span class="task" id="task"></span><span class="run" id="run"></span></div>
-<div class="camera-pair"><div class="viewport"><span class="camera-label">Main · continuous playback</span><img id="main" alt="Recorded main camera"><div class="empty" id="main-empty">No camera sample yet</div><div class="badge" id="hud"></div><span class="sample-age" id="main-age"></span></div><div class="viewport"><span class="camera-label" id="wrist-live-label">Right wrist · continuous playback</span><img id="right-live" alt="Continuous recorded right wrist camera"><div class="empty" id="right-empty">No wrist sample yet</div><span class="sample-age" id="right-age"></span></div></div>
+<div class="camera-pair" id="camera-pair"><div class="viewport"><span class="camera-label" id="main-live-label">Main · continuous playback</span><img id="main" alt="Recorded main camera"><div class="empty" id="main-empty">No camera sample yet</div><div class="badge" id="hud"></div><span class="sample-age" id="main-age"></span></div><div class="viewport"><span class="camera-label" id="wrist-live-label">Right wrist · continuous playback</span><img id="right-live" alt="Continuous recorded right wrist camera"><div class="empty" id="right-empty">No wrist sample yet</div><span class="sample-age" id="right-age"></span></div><div class="viewport" id="spectator-panel" hidden><span class="camera-label spectator-label">Side view · replay only</span><img id="spectator" alt="Spectator camera for replay viewers"><div class="empty" id="spectator-empty">No side-view sample yet</div><span class="sample-age" id="spectator-age"></span></div></div>
 <div class="observation-zone"><div class="look-label">What Astra looked at · decision snapshots</div><div class="observations"><div class="thumb"><img id="wrist" alt="Right wrist observation sent to the model"><span id="wrist-label">Right wrist</span></div><div class="thumb"><img id="observed-main" alt="Main observation sent to the model"><span>Main</span></div><div class="meta"><div class="opened" id="opened">No observation yet</div><div class="harness" id="harness"></div><div class="model-label" id="model"></div></div></div>
 <div class="phases" id="phases"><span>Observe</span><i>/</i><span>Program</span><i>/</i><span>Act</span><i>/</i><span>Verify</span></div></div>
 </section><section class="right"><div class="card tool-card"><div class="eyebrow">ROBOT TOOL CALL</div><div class="tool-name" id="tool">Awaiting decision</div><pre class="params" id="params"></pre><div class="returned-label">Returned</div><div class="returned" id="returned">No tool return yet</div></div>
 <div class="card message"><div class="eyebrow">AGENT MESSAGE EXCERPT</div><p id="note">Waiting for the first recorded response.</p></div>
-<div class="timeline-zone"><h2 class="timeline-title">Execution timeline</h2><div class="timeline" id="timeline" role="slider" tabindex="0" aria-label="Episode time" aria-valuemin="0"><div class="lane-label">Model</div><div class="track" id="models"></div><div class="lane-label">Tools</div><div class="track" id="tools"></div><div class="lane-label">Motion</div><div class="track" id="motion"></div><div class="lane-label">Images</div><div class="track" id="images"></div><div class="playhead" id="playhead"></div></div><div class="timeline-footer"><div class="axis"><span>0:00</span><span id="mid"></span><span id="end"></span></div><div class="caption">Actual execution record</div></div></div>
+<div class="timeline-zone"><h2 class="timeline-title">Execution timeline</h2><div class="timeline" id="timeline" role="slider" tabindex="0" aria-label="Episode time" aria-valuemin="0"><div class="lane-label">Model</div><div class="track" id="models"></div><div class="lane-label">Tools</div><div class="track" id="tools"></div><div class="lane-label">Motion</div><div class="track" id="motion"></div><div class="lane-label">Images</div><div class="track" id="images"></div><div class="playhead" id="playhead"></div></div><div class="timeline-footer"><div class="axis"><span>0:00</span><span id="mid"></span><span id="end"></span></div><div class="caption" id="record-caption">Actual execution record</div></div></div>
 </section></div>
 <nav class="controls" aria-label="Replay controls"><button id="play">Play</button><input id="seek" type="range" min="0" step="0.01" value="0" aria-label="Replay time"><span id="clock"></span><select id="speed" aria-label="Playback speed"><option value="1">1x</option><option value="2">2x</option><option value="4" selected>4x</option></select></nav>
 <details class="evidence"><summary>Recording details and original evidence</summary><p id="quality"></p><p id="timing"></p><details><summary>Events</summary><pre id="events"></pre></details><details><summary>Calls</summary><pre id="calls"></pre></details><details><summary>Result</summary><pre id="result"></pre></details></details>
@@ -36,6 +45,9 @@ const data=__DATA__;
 const $=id=>document.getElementById(id);
 const p=data.presentation,duration=p.duration_s;
 const wrist=p.active_arm==='left'?'left':'right', wristName=wrist==='left'?'Left wrist':'Right wrist';
+const streams=[[p.main,'main','main-empty','main-age'],[p[wrist]||[],'right-live','right-empty','right-age']];
+const hasSpectator=Boolean(p.spectator?.length);
+if(hasSpectator){$('spectator-panel').hidden=false;$('camera-pair').classList.add('has-spectator');streams.push([p.spectator,'spectator','spectator-empty','spectator-age']);}
 let time=0,speed=4,playing=false,last=0;
 const exportMode=new URLSearchParams(location.search).has('export');if(exportMode)document.body.classList.add('export');
 const stamp=t=>`${Math.floor(Math.max(0,t)/60)}:${String(Math.floor(Math.max(0,t)%60)).padStart(2,'0')}`;
@@ -45,7 +57,7 @@ function image(id,src){const el=$(id);if(src){if(el.getAttribute('src')!==src)el
 function clean(v){return typeof v==='number'?(Number.isInteger(v)?String(v):v.toFixed(4).replace(/0+$/,'').replace(/\.$/,'')):typeof v==='string'?v:JSON.stringify(v);}
 function params(args){return Object.entries(args).filter(([k])=>!['note','reason','hindsight'].includes(k)).flatMap(([k,v])=>v&&typeof v==='object'&&!Array.isArray(v)?Object.entries(v).map(([a,b])=>`${a} = ${clean(b)}`):[`${k} = ${clean(v)}`]).join('\n');}
 function draw(t){time=Math.max(0,Math.min(duration,t));$('seek').value=time;$('run').textContent=`Run ${stamp(time)}  |  ${speed}x playback`;$('hud').textContent=`${speed}x  ${stamp(time)}`;$('clock').textContent=`${stamp(time)} / ${stamp(duration)}`;
-for(const [series,id,empty,age] of [[p.main,'main','main-empty','main-age'],[p[wrist]||[],'right-live','right-empty','right-age']]){const frame=latest(series,time);image(id,frame?.image);$(empty).style.display=frame?.image?'none':'grid';$(empty).textContent=frame?'Camera sample missing':'No recorded sample yet';$(age).textContent=frame?`Sample age ${Math.max(0,time-frame.time_s).toFixed(1)}s`:'';}
+for(const [series,id,empty,age] of streams){const frame=latest(series,time);image(id,frame?.image);$(empty).style.display=frame?.image?'none':'grid';$(empty).textContent=frame?'Camera sample missing':'No recorded sample yet';$(age).textContent=frame?`Sample age ${Math.max(0,time-frame.time_s).toFixed(1)}s`:'';}
 
 const decision=latest(p.decisions,time);image('wrist',decision?.images?.[wrist]);image('observed-main',decision?.images?.main);$('opened').textContent=decision?`Opened at ${stamp(decision.time_s)}`:'No observation yet';
 const tool=latest(p.tools,time,'start');$('tool').textContent=tool?.name||'Awaiting decision';$('params').textContent=tool?params(tool.args):'';$('note').textContent=tool?.note||'Waiting for the next recorded response.';
@@ -54,7 +66,51 @@ let phase='Verify';if(active(p.models,time))phase='Program';else if(active(p.too
 $('playhead').style.left=`calc(68px + (100% - 68px) * ${duration?time/duration:0})`;$('timeline').setAttribute('aria-valuenow',time.toFixed(2));}
 for(const [id,xs,color] of [['models',p.models,'--blue'],['tools',p.tools,'--orange'],['motion',p.motion,'--teal'],['images',p.decisions.map(d=>({start:d.time_s,end:d.time_s})),'--purple']]){for(const x of xs){const bar=document.createElement('div');bar.className='interval';bar.style.cssText=`left:${duration?100*x.start/duration:0}%;width:${duration?100*(x.end-x.start)/duration:0}%;background:var(${color})`;bar.title=`${stamp(x.start)} – ${stamp(x.end)}${x.timing?' · '+x.timing:''}`;$(id).append(bar);}}
 $('wrist-live-label').textContent=wristName+' · continuous playback';$('right-live').alt='Continuous recorded '+wristName.toLowerCase()+' camera';$('wrist-label').textContent=wristName;$('wrist').alt=wristName+' observation sent to the model';
+if(hasSpectator){$('main-live-label').textContent='Overhead · Astra’s view';$('wrist-live-label').textContent=wristName+' · Astra’s view';$('subtitle').textContent='Simulated tool calls, camera views, and arm motion on a shared timeline';$('record-caption').textContent='Simulation record';}
 $('task').textContent=p.title;$('harness').textContent=p.harness_label;$('model').textContent=`${p.model} / ${p.effort} effort`;$('seek').max=duration;$('timeline').setAttribute('aria-valuemax',duration);$('mid').textContent=stamp(duration/2);$('end').textContent=stamp(duration);$('timing').textContent=p.timing_note;$('quality').textContent=`${data.frames.length} recorded frames · ${data.missing_frames} missing/corrupt · ${data.damaged_lines} damaged log lines. Physical success remains unverified.`;
+if(hasSpectator&&data.result?.mode==='scripted'){
+    $('model').textContent='Scripted targets';
+    document.querySelector('.look-label').textContent='Recorded views · action snapshots';
+    $('main-live-label').textContent='Overhead · recorded view';
+    $('wrist-live-label').textContent=wristName+' · recorded view';
+    $('wrist').alt='Recorded wrist snapshot';
+    $('observed-main').alt='Recorded overhead snapshot';
+}
+const experiment=data.result?.calibration_experiment;
+if(experiment){
+    const [dx,dy]=experiment.overhead_offset_mm;
+    const wristInput=data.result.policy_cameras.includes(wrist);
+    const scripted=data.result.mode==='scripted';
+    const signed=n=>(n>0?'+':'')+clean(n);
+    const pickup=experiment.pickup;
+    $('experiment').hidden=false;
+    $('experiment-title').textContent=scripted?'Simulation · scripted calibration baseline':'Simulation · calibration and wrist correction test';
+    const layout=experiment.layout==='varied'?'Varied cube and X positions':'Classic cube and X positions';
+    const offset=dx||dy?`Overhead projection shifted ${signed(dx)} mm X, ${signed(dy)} mm Y in the left arm base`:'Overhead projection offset 0 mm (control)';
+    const views=scripted?'Fixed targets · camera feeds shown for review':`Astra input: overhead${wristInput?' + left wrist':' only'}`;
+    $('experiment-setup').textContent=`${layout} (seed ${data.result.seed}) · ${offset} · ${views}`;
+    $('main-live-label').textContent=scripted?'Overhead · recorded view':'Overhead · Astra input';
+    $('wrist-live-label').textContent=wristName+(scripted?' · recorded view':wristInput?' · Astra input':' · replay only');
+    $('wrist').parentElement.hidden=!wristInput;
+    const first=pickup.first_approach_xy_error_mm, close=pickup.first_close_xy_error_mm;
+    const alignment=first===null?'No approach recorded':`First approach ${first.toFixed(1)} mm off center`;
+    const closing=close===null?'No jaw close recorded':`first close ${close.toFixed(1)} mm off center (${pickup.first_close_grasped?'grasped':'missed'})`;
+    const stoppedAtPickup=scripted&&pickup.first_close_grasped===false&&data.result.termination_reasons?.includes('give_up');
+    const outcome=data.result.placed_on_x?'Placed on X':stoppedAtPickup?'Stopped before transfer to X':'Placement incomplete';
+    $('experiment-score').textContent=`${alignment} · ${closing} · ${outcome}`;
+}
+const transit=data.result?.transit_experiment;
+if(transit){
+    const transfer=transit.plans.find(plan=>plan.carrying_cube);
+    const mode=transit.planner==='detour'?'C-space detour search':'Direct-only baseline';
+    $('transit-experiment').hidden=false;
+    const targets=data.result.mode==='scripted'?'Scripted targets':'Astra targets';
+    $('transit-title').textContent=`Simulation · ${mode} · ${targets} · seed ${data.result.seed}`;
+    const route=transfer?.status==='detour'
+        ?`Direct transfer blocked · detour reduced from ${transfer.raw_segments} to ${transfer.route_segments} segments · ${transfer.planning_ms.toFixed(0)} ms planning`
+        :transfer?`Transfer plan ${transfer.status.replaceAll('_',' ')}`:'Transfer planning not reached';
+    $('transit-score').textContent=`${route} · ${data.result.placed_on_x?'Cube placed on X':'Placement incomplete'}`;
+}
 for(const id of ['events','calls','result'])$(id).parentElement.addEventListener('toggle',()=>{if($(id).parentElement.open&&!$(id).textContent)$(id).textContent=JSON.stringify(data[id],null,2);});
 $('seek').oninput=()=>draw(Number($('seek').value));$('speed').onchange=()=>{speed=Number($('speed').value);draw(time);};$('play').onclick=()=>{playing=!playing;if(playing&&time>=duration)draw(0);last=performance.now();$('play').textContent=playing?'Pause':'Play';};
 $('timeline').onclick=e=>{const r=$('models').getBoundingClientRect();draw((e.clientX-r.left)/r.width*duration);};$('timeline').onkeydown=e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();draw(e.key==='Home'?0:e.key==='End'?duration:time+(e.key==='ArrowRight'?1:-1));}};

@@ -40,7 +40,7 @@ def trajectory(start, target):
 
 
 class PosePlanner:
-    """Nominal YAM/linear-4310 grasp_site IK in right robot base axes.
+    """Nominal YAM/linear-4310 grasp_site IK in the arm's base axes.
 
     The scene registration and swept-path checker are separate trusted inputs;
     a successful IK solve alone never certifies real-world clearance.
@@ -104,7 +104,9 @@ def pose_tool_available(arm):
             and callable(arm.path_clearance_check))
 
 
-def goal_tools(arm):
+def goal_tools(arm, max_steps=None):
+    projection = arm.pose_projection
+
     def execute(args, observation, *, gripper=False):
         arm.check()
         arm._approved_path = []
@@ -112,32 +114,91 @@ def goal_tools(arm):
             if not isinstance(args.get('note'), str) or not args['note'].strip():
                 raise PlanningError('note required')
             start = arm.last.copy()
+            context = None
+            segments = None
+            if projection:
+                measured = checked_vector(arm.measured_feedback()['position'], (7,))
+                if np.max(np.abs(measured[:6] - start[:6])) > .008:
+                    raise PlanningError('arm must settle within 0.008 rad before another goal')
+                context = dict(action='set_gripper' if gripper else 'move_gripper_to_pose',
+                               step=arm.t, frame=projection[0], active_arm=arm.active_side,
+                               measured_joints=measured.tolist(), previous_action=arm.tabletop_last_action,
+                               parked_joints=arm.initial[arm.parked_slice].tolist(), arguments=args)
             if gripper:
                 value = args.get('opening')
                 if isinstance(value, bool) or not isinstance(value, (float, int)) or not 0 <= value <= 1:
                     raise PlanningError('opening must be between 0 (closed) and 1 (open)')
                 target = start.copy()
                 target[6] = value
+                if projection and 'contact_height_m' in args:
+                    _, normal, project = projection
+                    surface = project({'u': .5, 'v': .5}, 0., 'table center')
+                    position, rotation = arm.pose_planner.fk(start)
+                    height = args['contact_height_m']
+                    current_height = float(normal @ (position - surface))
+                    if (type(height) not in (int, float) or not 0 <= height < current_height
+                            or rotation[:, 2] @ normal > -.99 or value == start[6]):
+                        raise PlanningError('contact height must be below the current top-down pose and change the jaw opening')
+                    contact = position + (height - current_height) * normal
+                    lower = arm.pose_planner.solve(start, contact, rotation, arm.space.low, arm.space.high)
+                    actuated = lower.copy()
+                    actuated[6] = value
+                    segments = [('lower', trajectory(start, lower)), ('actuate', trajectory(lower, actuated)),
+                                ('return', trajectory(actuated, target))]
+                    context['contact_position_m'] = contact.tolist()
+                    context['segments'] = [dict(name=name, waypoints=len(path)) for name, path in segments]
             else:
                 if not pose_tool_available(arm):
-                    raise PlanningError('pose prerequisites unavailable; assess guarded move_joints using current views and measured feedback')
-                if args.get('frame') != 'right_base':
-                    raise PlanningError('pose frame must be right_base; never treat camera pixels as metres')
-                position = np.asarray(args.get('position_m'), dtype=float)
-                rotation = np.asarray(args.get('rotation_matrix'), dtype=float)
-                if (position.shape != (3,) or rotation.shape != (3, 3)
-                        or not np.all(np.isfinite(position)) or not np.all(np.isfinite(rotation))
-                        or not np.allclose(rotation.T@rotation, np.eye(3), atol=1e-5)
-                        or not np.isclose(np.linalg.det(rotation), 1., atol=1e-5)):
-                    raise PlanningError('supply finite position_m[3] and proper rotation_matrix[3][3]')
+                    raise PlanningError('pose prerequisites unavailable')
+                if projection:
+                    from tabletop_targets import top_down_grasp_rotation
+
+                    _, normal, project = projection
+                    height, yaw = args['height_m'], args['yaw_rad']
+                    if type(height) not in (int, float) or type(yaw) not in (int, float) or not np.isfinite(yaw):
+                        raise PlanningError('height_m and yaw_rad must be finite numbers')
+                    position = project({'u': args['u'], 'v': args['v']}, height, 'pose target')
+                    _, measured_rotation = arm.pose_planner.fk(measured)
+                    rotation = top_down_grasp_rotation([np.cos(yaw), np.sin(yaw), 0.], normal, measured_rotation)
+                    context.update(position_m=position.tolist(), rotation_matrix=rotation.tolist())
+                else:
+                    if args.get('frame') != 'right_base':
+                        raise PlanningError('pose frame must be right_base; never treat camera pixels as metres')
+                    position = np.asarray(args.get('position_m'), dtype=float)
+                    rotation = np.asarray(args.get('rotation_matrix'), dtype=float)
+                    if (position.shape != (3,) or rotation.shape != (3, 3)
+                            or not np.all(np.isfinite(position)) or not np.all(np.isfinite(rotation))
+                            or not np.allclose(rotation.T@rotation, np.eye(3), atol=1e-5)
+                            or not np.isclose(np.linalg.det(rotation), 1., atol=1e-5)):
+                        raise PlanningError('supply finite position_m[3] and proper rotation_matrix[3][3]')
                 target = arm.pose_planner.solve(start, position, rotation, arm.space.low, arm.space.high)
-            points = trajectory(start, target)
-            if message := arm.pre_check(points, planned=True):
+            # The optional transit experiment is installed by the simulator.
+            # Station motion and contact macros use their existing planning path.
+            transit = getattr(arm, 'plan_pose_transit', None)
+            if not gripper and context is not None and callable(transit):
+                context['target_joints'] = target.tolist()
+                points = transit(start, target, context, observation, max_steps)
+            else:
+                points = trajectory(start, target) if segments is None else np.concatenate([path for _, path in segments])
+            if max_steps is not None and arm.t + len(points) > max_steps:
+                raise PlanningError('planned goal exceeds the remaining control-step budget')
+            checker = None
+            if context is not None:
+                context['target_joints'] = target.tolist()
+
+                def checker(path):
+                    return arm.path_clearance_check(path, context, observation)
+
+            if message := arm.pre_check(points, planned=True, planned_checker=checker):
                 return ToolResult(error='pre-check rejected planned motion: '+message)
-        except (PlanningError, TypeError, ValueError, ImportError) as exc:
+        except (ImportError, KeyError, TypeError, ValueError, np.linalg.LinAlgError) as exc:
             return ToolResult(error=str(exc))
         actions = [Action(data=p.copy()) for p in points]
-        actions[-1] = Action(data=points[-1].copy(), meta={'chunk_final': True})
+        meta = {'chunk_final': True}
+        if context is not None:
+            arm.record(dict(kind='pose_plan', **context, waypoints=points.tolist()))
+            meta['tabletop_action'] = context['action']
+        actions[-1] = Action(data=points[-1].copy(), meta=meta)
         return ToolResult(chunk=ActionChunk(actions=actions, control_hz=30.),
                           target=target.copy(),
                           note=f'Planned goal in {len(actions)} local waypoints; observe again after completion.')
@@ -157,10 +218,29 @@ def goal_tools(arm):
               'position_m': {'type': 'array', 'items': {'type': 'number'}, 'minItems': 3, 'maxItems': 3},
               'rotation_matrix': {'type': 'array', 'items': {'type': 'array', 'items': {'type': 'number'}, 'minItems': 3, 'maxItems': 3}, 'minItems': 3, 'maxItems': 3}},
              ['frame', 'position_m', 'rotation_matrix'], execute),
-        tool('set_gripper', 'Plan a full close/open goal while keeping the six arm joints fixed. '
-             '0=closed, 1=open. Local interpolation and whole-path checks apply. Observe before the next action.',
-             {'opening': {'type': 'number', 'minimum': 0, 'maximum': 1}}, ['opening'],
-             lambda args, obs: execute(args, obs, gripper=True))]
+    ]
+    if projection:
+        tools[0] = tool('move_gripper_to_pose',
+            'Choose an absolute destination for the grasp point. Specify where it would appear in the full '
+            'main image at the requested height above the table, and choose a jaw angle. '
+            'The planner solves IK and checks the path. Jaw opening stays fixed. Check arrival after each action.',
+            {'u': {'type': 'number', 'minimum': 0, 'maximum': 1, 'description': 'Image fraction from the left.'},
+             'v': {'type': 'number', 'minimum': 0, 'maximum': 1, 'description': 'Image fraction from the top.'},
+             'height_m': {'type': 'number', 'minimum': 0, 'description': 'Grasp-point height above the table in metres.'},
+             'yaw_rad': {'type': 'number', 'description': 'Jaw-closing line angle from base +X toward +Y. The jaws point down.'}},
+            ['u', 'v', 'height_m', 'yaw_rad'], execute)
+    gripper_properties = {'opening': {'type': 'number', 'minimum': 0, 'maximum': 1}}
+    gripper_description = ('Open or close the jaws at the current grasp pose. 0=closed, 1=open. '
+                           'Whole-path checks apply. Observe before the next action.')
+    if projection:
+        gripper_properties['contact_height_m'] = {
+            'type': 'number', 'minimum': 0,
+            'description': 'Optional contact height above the table, at the current XY and jaw angle.',
+        }
+        gripper_description += (' With contact_height_m, lower from the current hover, actuate the jaws at that '
+                                'height, then return to the hover. Confirm alignment and intended contact first.')
+    tools.append(tool('set_gripper', gripper_description, gripper_properties, ['opening'],
+                      lambda args, obs: execute(args, obs, gripper=True)))
     return ToolLibrary([tool for tool in tools
                         if (tool.name == 'move_gripper_to_pose' and pose_tool_available(arm))
                         or (tool.name == 'set_gripper' and callable(arm.path_clearance_check))])

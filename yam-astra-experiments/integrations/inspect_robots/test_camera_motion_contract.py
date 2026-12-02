@@ -85,6 +85,17 @@ class CameraMotionContractTests(unittest.TestCase):
         self.assertEqual(len(bodies), 2)
         self.assertFalse(self.robot.commands)
 
+    def test_overhead_only_feedback_compares_only_delivered_views(self):
+        self.arm.policy_cameras = ('main',)
+        self.arm.include_main_comparison = False
+        first = self.arm.decision_observation(self.observation)
+        second = self.arm.decision_observation(first)
+        self.assertEqual(set(second.images), {'main'})
+        changes = next(line for line in second.extra['motion_report']['lines']
+                       if line.startswith('JPEG content changed'))
+        self.assertIn('main=', changes)
+        self.assertNotIn('right=', changes)
+
     def test_coarse_boundaries_preserve_clearance_and_fine_guards(self):
         from offline_run007_approach import replay_inputs, scenario
         decisions, left, bounds = replay_inputs()

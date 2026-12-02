@@ -33,6 +33,16 @@ The run appears in `yam-cspace-planner/runs/relative-001/`. Open its
 `replay.html`. To export MP4, follow [section 5](#5-open-the-replay-and-export-mp4)
 and set `RUN_DIR="$PROJECT/runs/relative-001"`.
 
+### Fixed-orientation approach experiment
+
+Add `--fixed-orientation-approach` to the `tabletop-relative` station arguments
+for the alternate policy. It uses `runs/relative-fixed-NNN/` for its evidence.
+Each move translates with the grasp orientation fixed or rotates in place with
+visible clearance. The policy reviews fresh readback and images between moves.
+The planner checks each nominal waypoint for at most 1° of orientation drift
+during translation and 2 mm of grasp-point drift during rotation. Use the
+station's attended clearance review for the full arm, wrist, and gripper sweep.
+
 ## Absolute Cartesian trial
 
 The Cartesian runner is wired into Inspect Robots. It sends new overhead and
@@ -42,6 +52,30 @@ then calls one of four tools. Each tool
 projects its target into the left arm’s base frame and builds an IK trajectory.
 Four movement actions plus a final observation and `done` are the best-case run.
 The runner records corrections and retry calls in the same episode.
+
+### Generic pose goal trial
+
+Use `--task tabletop-pose` with the same station calibration, arm model setup,
+and clearance checker flags below. Astra chooses the desired grasp point's
+normalized pixel in the full main view, height above the table in metres, and
+top-down jaw angle. `move_gripper_to_pose` goes to that pose with the current
+jaw opening. `set_gripper` opens or closes the jaws at the current pose. With
+`contact_height_m`, it lowers at the current XY and yaw, changes the jaw
+opening, and returns to the starting position under one clearance check. Astra
+chooses the destination, contact height, and timing. Logs go to `runs/pose-NNN/`.
+
+The checker must support both tool names. It receives the exact joint path,
+the active base frame, measured and target joints, the parked arm's reference,
+tool arguments, and the current observation. Pose requests also include the
+resolved metric position and rotation. For a contact action, the context gives
+the contact point and the number of waypoints in each segment. Use the observed block and gripper state
+to check intended contact and the swept volume of a held block. A blocked
+direct interpolation is rejected. This mode does not search for a detour.
+
+For the first session, add `--hover-only` to the preflight and the attended run
+to end after one pose move and its final observation. Confirm actual clearance
+and tracking before starting the full trial. Hover evidence goes to
+`runs/pose-hover-NNN/`.
 
 ## 1. Check the station files
 
