@@ -156,3 +156,27 @@ requires a verified tool center point, whole-path clearance for the actual
 station and held block, and grasp and placement feedback. The live
 `tabletop-ik` task takes Astra's jaw line at the block hover and checks the
 resulting trajectory before motion.
+
+## Relative hover with two camera views
+
+In a station setup with the daemon in confirmed SAFE HOLD, the relative
+hover can use the overhead and active wrist views. Run the preview from
+the experiment checkout with the station Python. Supply the V4L2 color
+devices for the station.
+
+```bash
+PYTHONPATH=YAM/gello_software python -B integrations/inspect_robots/preview-ps-hover.py \
+  --main /dev/video_overhead --left /dev/video_left
+python -B integrations/inspect_robots/astra_run.py \
+  --task tabletop-relative --hover-only --main-left-only --check-station
+```
+
+A local `--tabletop-grid-hint` JSON can provide the approximate cube and X
+offsets from the left base center in table coordinates. Each entry
+(`cube_center_relative_to_base_center_in_grid_axes_mm_approx` and
+`target_X_relative_to_base_center_in_grid_axes_mm_approx`) contains numeric
+`right` and `away_from_front` offsets in millimeters. The optional
+`left_base_axes_for_table_grid` object maps `right`, `away_from_front`,
+and `up` to signed base axes. Verify the mapping on the station before
+using it. Relative hover was exercised on hardware through a tracking
+stop with confirmed hold. A centered physical hover remains unverified.

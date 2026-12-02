@@ -67,6 +67,7 @@ class PauseOnIntervention:
 
 PROFILE = ROOT / 'profiles/shurui-mcap.yaml'
 STATION_CHANNELS = {
+    'ps': {'left': 'can_follower_l', 'right': 'can_follower_r'},
     'rhos-nuc-1': {'left': 'can_yam_b', 'right': 'can_yam_a'},
     'rhos-nuc-3': {'left': 'can_yam_l', 'right': 'can_yam_r'},
 }
@@ -293,6 +294,10 @@ class StationPolicy(LLMAgentPolicy):
             if self.station.hover_only and self.station.tabletop_last_action in {'move_above_block', 'move_gripper_to_pose'}:
                 return ActionChunk(actions=[], terminal=Termination(
                     'done', 'Hover trajectory ended. Inspect final position and jaw alignment.'))
+            if (self.station.hover_only and self.station.task_id == 'tabletop-relative'
+                    and self.station.relative_moves_completed >= 2):
+                return ActionChunk(actions=[], terminal=Termination(
+                    'done', 'Two hover moves completed. Inspect final alignment and hold.'))
             reference = observation.extra.get('guard_reference', self.station.last)
             if not np.array_equal(reference, self.station.last):
                 raise SafetyAbort('guard reference differs from station setpoint; pause for review')
@@ -399,10 +404,15 @@ class StationArm:
 
     def __init__(self, robot, preview, status, *, session=None, deadline=None, simulated=False,
                  path_clearance_check=None, pose_planner=None, pose_inputs_available=False,
-                 task_id='pick-place', tabletop=None, fixed_orientation_approach=False, pose_projection=None):
+                 task_id='pick-place', tabletop=None, fixed_orientation_approach=False, pose_projection=None,
+                 tabletop_grid_hint=None, policy_cameras=None, tabletop_grid_axes=None):
         self.task_id = task_id
         self.tabletop = tabletop
         self.fixed_orientation_approach = fixed_orientation_approach
+        self.tabletop_grid_hint = tabletop_grid_hint
+        self.tabletop_grid_axes = tabletop_grid_axes
+        if policy_cameras is not None:
+            self.policy_cameras = policy_cameras
         self.hover_only = False
         self.pose_projection = pose_projection
         self.active_side = tabletop.arm_side if tabletop is not None else (
@@ -500,6 +510,7 @@ class StationArm:
         self.previous_decision = None
         self._approved_path = []
         self.tabletop_last_action = None
+        self.relative_moves_completed = 0
         self.tabletop_grasp_rotation = None
         return self.observe()
 
@@ -560,7 +571,7 @@ class StationArm:
             images = {**fresh.images, 'main_comparison': comparison}
             lines.append('main_comparison is a derived display, not another camera: LEFT previous decision, '
                          'RIGHT current decision; both crop main pixels x=96:544, y=192:448. '
-                         'Use the full main/left/right views for clearance and anything outside that crop.')
+                         f'Use the full {"/".join(self.policy_cameras)} views for clearance and anything outside that crop.')
             if self.journal is not None:
                 output = io.BytesIO()
                 Image.fromarray(comparison).save(output, format='JPEG')
@@ -592,7 +603,10 @@ class StationArm:
 
     def observation_guidance(self):
         if self.task_id == 'tabletop-relative':
-            return 'Compare main and left wrist views before and after each relative end-effector move.'
+            guidance = 'Compare main and left wrist views before and after each relative end-effector move.'
+            if self.tabletop_grid_hint:
+                guidance += ' ' + self.tabletop_grid_hint
+            return guidance
         if self.task_id in CALIBRATED_TABLETOP_TASKS:
             return (f'Use main for target pixels and the {self.active_side} wrist view for jaw alignment '
                     'and visual retention. Review the latest images and readback before choosing one action.')
@@ -603,6 +617,12 @@ class StationArm:
             return ('Choose the destination with move_gripper_to_pose and use set_gripper for opening or closing. '
                     'Inspect new views and readback after each action.')
         if self.task_id == 'tabletop-relative':
+            if self.hover_only:
+                motion = ('translate the open gripper with fixed orientation' if self.fixed_orientation_approach
+                          else 'translate and turn the open gripper in one clear-transit move')
+                return (f'Use move_eef_by to {motion}. '
+                        'Keep the grasp point at or above its starting height. '
+                        'End after an approach and at most one correction.')
             if self.fixed_orientation_approach:
                 return ('Translate with the grasp orientation fixed. Use a separate in-place rotation '
                         'after reviewing new images and readback in clear space. Use set_gripper for jaw motion.')
@@ -647,6 +667,8 @@ class StationArm:
             return 'invalid waypoints or no measured start'
         delta = np.abs(points - self.last)
         cap, clearance = MAX_MOVE_RAD, 'unknown'
+        if self.task_id == 'tabletop-relative' and self.hover_only:
+            cap = None
         if planned:
             checker = self.path_clearance_check if planned_checker is None else planned_checker
             if checker is None:
@@ -672,7 +694,8 @@ class StationArm:
         self.record(dict(kind='move_allowance', phase=self.motion_phase,
                          cap_rad=cap, clearance=clearance,
                          requested_rad=float(np.max(delta[:, :6]))))
-        if not planned and (np.any(delta[:, :6] > cap + 1e-9) or np.any(delta[:, 6] > MAX_GRIPPER_DELTA + 1e-9)):
+        if cap is not None and (np.any(delta[:, :6] > cap + 1e-9)
+                                or np.any(delta[:, 6] > MAX_GRIPPER_DELTA + 1e-9)):
             return (f'split the motion: maximum {cap} rad/joint and '
                     f'{MAX_GRIPPER_DELTA:.2f} gripper per move; clearance {clearance}. '
                     'Choose a target within these per-call limits.')
@@ -823,6 +846,8 @@ class StationArm:
             if self._approved_path:
                 raise SafetyAbort('Cartesian action ended before its approved path completed')
             self.tabletop_last_action = completed
+            if completed == 'move_eef_by':
+                self.relative_moves_completed += 1
             if completed == 'move_above_block':
                 self.tabletop_grasp_rotation = np.asarray(action.meta['tabletop_grasp_rotation'])
             self.record(dict(kind='tabletop_completed', step=self.t + 1, action=completed))
@@ -974,6 +999,37 @@ def configuration():
     return profile, configs, channels
 
 
+def read_tabletop_grid_hint(path):
+    data = json.loads(path.read_text())
+    locations = []
+    for key, label in (('cube_center', 'cube'), ('target_X', 'X')):
+        entry = data[f'{key}_relative_to_base_center_in_grid_axes_mm_approx']
+        offsets = [entry['right'], entry['away_from_front']]
+        if any(type(value) not in (int, float) or not np.isfinite(value) for value in offsets):
+            raise ValueError('grid offsets must be finite numbers in millimeters')
+        right, away = offsets
+        locations.append(f'{label} {right:+.0f} mm right and {away:+.0f} mm away from the front')
+    axes = data.get('left_base_axes_for_table_grid')
+    grid_to_base = None
+    if axes is not None:
+        horizontal = [axes['right'], axes['away_from_front']]
+        if (any(axis not in ('+x', '-x', '+y', '-y') for axis in horizontal)
+                or horizontal[0][1] == horizontal[1][1] or axes['up'] != '+z'):
+            raise ValueError('table grid needs distinct signed base XY axes and base +Z up')
+        basis = {'+x': (1, 0, 0), '-x': (-1, 0, 0), '+y': (0, 1, 0), '-y': (0, -1, 0)}
+        grid_to_base = np.array([basis[axis] for axis in horizontal] + [(0, 0, 1)]).T
+    guidance = ('Approximate layout from an earlier image, relative to the center of the left base: '
+            + ', '.join(locations) + '. These offsets use the table grid axes. '
+            'Use only for a rough sense of direction and distance after checking the live main view. '
+            'Use visual feedback for clearance, final alignment, and depth.')
+    if axes is not None:
+        guidance += (f' On this station, table right maps approximately to base {axes["right"].upper()} '
+                     f'and away from the front maps to base {axes["away_from_front"].upper()}.')
+    else:
+        guidance += ' Determine base-axis directions from fresh views and measured motion.'
+    return guidance, grid_to_base
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--task', choices=['pick-place', 'usb-insertion', *sorted(TABLETOP_TASKS)], default='pick-place',
@@ -1000,9 +1056,12 @@ def main():
         help='New directory for exact path JSON and all three camera images')
     parser.add_argument('--tabletop-calibration', type=Path, help='Local main camera and table calibration JSON')
     parser.add_argument('--tabletop-extrinsics', type=Path, help='QZ main camera calibration in the left base')
+    parser.add_argument('--tabletop-grid-hint', type=Path, help='Approximate tabletop layout for tabletop-relative')
     parser.add_argument('--tabletop-setup', type=Path, help='Local gripper geometry and arm model JSON')
     parser.add_argument('--tabletop-checker', type=Path, help='Local Python module defining check_path(path, context, observation)')
-    parser.add_argument('--hover-only', action='store_true', help='End after one calibrated tabletop approach and final observation')
+    parser.add_argument('--hover-only', action='store_true', help='Run just the open-gripper tabletop approach')
+    parser.add_argument('--main-left-only', action='store_true',
+                        help='Use overhead and left wrist views for a relative hover')
     parser.add_argument('--one-shot', action='store_true', help='Plan the entire tabletop pick and place from one tool call')
     parser.add_argument('--fixed-orientation-approach', action='store_true',
                         help='Use separate translation and rotation moves for tabletop-relative')
@@ -1011,10 +1070,21 @@ def main():
     pose_projection = pose_planner = calibration = checker = setup = None
     pose_trial = args.task == 'tabletop-pose'
     relative = args.task == 'tabletop-relative'
+    grid_hint = None
+    grid_axes = None
+    if args.tabletop_grid_hint is not None:
+        if not relative:
+            parser.error('--tabletop-grid-hint requires --task tabletop-relative')
+        try:
+            grid_hint, grid_axes = read_tabletop_grid_hint(args.tabletop_grid_hint)
+        except (OSError, KeyError, ValueError, TypeError) as exc:
+            parser.error(f'invalid tabletop grid hint: {exc}')
     if args.one_shot and (not pose_trial or args.hover_only):
         parser.error('--one-shot requires --task tabletop-pose and cannot be combined with --hover-only')
-    if args.hover_only and args.task not in CALIBRATED_TABLETOP_TASKS:
-        parser.error('--hover-only requires --task tabletop-ik or tabletop-pose')
+    if args.hover_only and args.task not in TABLETOP_TASKS:
+        parser.error('--hover-only requires a tabletop task')
+    if args.main_left_only and not (relative and args.hover_only):
+        parser.error('--main-left-only requires --task tabletop-relative --hover-only')
     if args.fixed_orientation_approach and not relative:
         parser.error('--fixed-orientation-approach requires --task tabletop-relative')
     if relative and (args.resume or args.approach_target is not None):
@@ -1081,7 +1151,11 @@ def main():
     if args.one_shot:
         spec.update(prompt=spec['prompt'].with_name('one_shot_prompt.txt'),
                     output_prefix='pose-pick-place-', title='Foam block pick and place in one tool call')
-    if args.hover_only and pose_trial:
+    if args.hover_only and relative:
+        spec.update(output_prefix='relative-hover-', title='Vision-guided left-arm hover',
+                    prompt=spec['prompt'].with_name('relative_hover_prompt.txt'),
+                    instruction='Move the open left gripper above the pink cube. Stop at the hover.')
+    elif args.hover_only and pose_trial:
         spec.update(output_prefix='pose-hover-', title='Foam block absolute pose hover',
                     instruction=f'Move the open {active_side} gripper above the pink foam block. '
                                 'Choose the destination and jaw angle from the current images. End after the approach.')
@@ -1109,13 +1183,16 @@ def main():
         episodes=1, max_llm_calls=MAX_CALLS, max_retries=args.model_attempts,
         model_timeout_s=args.model_timeout, resume_source=str(args.resume) if args.resume else None,
         recovered_calls=resume_state['calls_used'] if resume_state else 0, max_seconds=MAX_SECONDS,
-        effective_cap_rad=None if pose_trial else MAX_MOVE_RAD, attended_verified_path_cap_rad=APPROACH_MOVE_RAD,
+        effective_cap_rad=None if pose_trial or (relative and args.hover_only) else MAX_MOVE_RAD,
+        attended_verified_path_cap_rad=APPROACH_MOVE_RAD,
         max_gripper_delta=MAX_GRIPPER_DELTA,
         task_id=spec['id'], instruction=spec['instruction'], fixed_orientation_approach=args.fixed_orientation_approach,
         prompt_path=str(prompt_path), prompt_sha256=hashlib.sha256(prompt_path.read_bytes()).hexdigest(),
         max_steps=MAX_STEPS, output=str(output),
         calibration_required=args.task in CALIBRATED_TABLETOP_TASKS, grasp_example_required=False,
         active_arm=active_side,
+        policy_cameras=['main', 'left'] if args.main_left_only else ['main', 'left', 'right'],
+        **({'tabletop_grid_hint': grid_hint} if grid_hint else {}),
         tabletop_configuration_loaded=calibration is not None,
         tabletop_checker_loaded=callable(checker), one_shot=args.one_shot,
         channels=channels, attempt_already_consumed=output.exists(),
@@ -1158,13 +1235,16 @@ def main():
         preview.bootstrap(1.)
         arm = StationArm(robot, preview, status, task_id=args.task, tabletop=tabletop,
                          pose_planner=pose_planner, fixed_orientation_approach=args.fixed_orientation_approach,
-                         pose_projection=pose_projection, path_clearance_check=checker if pose_trial else None)
+                         pose_projection=pose_projection, path_clearance_check=checker if pose_trial else None,
+                         tabletop_grid_hint=grid_hint,
+                         tabletop_grid_axes=grid_axes if args.hover_only else None,
+                         policy_cameras=('main', 'left') if args.main_left_only else None)
         arm.hover_only = args.hover_only
         if args.one_shot:
             arm.one_shot_pick_place = True
             arm.verify_pickup = checker_module.verify_pickup
             arm.verify_placement = checker_module.verify_placement
-        arm.reset(Scene(id='preflight', instruction='Observe only'))
+        preflight_observation = arm.reset(Scene(id='preflight', instruction='Observe only'))
         if resume_state:
             comparison = validate_pose(resume_state, robot.get_joint_state())
             print(json.dumps(dict(resume_pose_check=comparison)))
@@ -1173,9 +1253,13 @@ def main():
             attended_approach_check(arm, args.approach_target, args.station_review_dir,
                                     station=station, right_channel=channels['right'])
         print(arm.motion_allowance())
-        print('Station observations and daemon checks passed.')
         if args.task in TABLETOP_TASKS and arm.last[6] < .95:
             raise RuntimeError(f'start the tabletop trial with the {active_side} gripper open')
+        print(json.dumps(dict(
+            station=station, active_channel=channels[active_side], safety_state=status['state'],
+            hold_confirmed=status['hold_confirmed'], cameras=preflight_observation.extra['cameras'],
+            gripper_opening=float(arm.last[6]))))
+        print('Station observations and daemon checks passed.')
         if not args.run:
             return
         try:
@@ -1188,6 +1272,7 @@ def main():
             task_id=spec['id'], instruction=spec['instruction'], replay_title=spec['title'],
             model=args.model,
             fixed_orientation_approach=args.fixed_orientation_approach,
+            **({'tabletop_grid_hint': grid_hint} if grid_hint else {}),
             prompt_sha256=hashlib.sha256(prompt_path.read_bytes()).hexdigest(),
             runner_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             max_llm_calls=MAX_CALLS, max_seconds=MAX_SECONDS, max_steps=MAX_STEPS,
@@ -1220,7 +1305,7 @@ def main():
         # Use a separate HTTP preview client; no shared opener across threads.
         recording_preview = observer_module().PreviewClient()
         recording_preview.bootstrap(1.)
-        arm.recorder = PreviewRecorder(recording_preview, arm.journal)
+        arm.recorder = PreviewRecorder(recording_preview, arm.journal, views=arm.policy_cameras)
         try:
             arm.recorder.start()
             with SupervisedMotionSession(safety, uuid.uuid4().hex,

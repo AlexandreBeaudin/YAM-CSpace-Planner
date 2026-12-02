@@ -55,6 +55,48 @@ def synthetic_station(checker, side='right'):
 
 
 class TabletopPolicyTests(unittest.TestCase):
+    def test_relative_hover_keeps_gripper_open_and_stops_after_two_moves(self):
+        fixture, robot, _ = synthetic_station(None, side='left')
+        arm = run.StationArm(robot, fixture.preview, {'joint_limits': [[-3., 3.]] * 14},
+                             simulated=True, task_id='tabletop-relative', policy_cameras=('main', 'left'),
+                             pose_planner=fixture.tabletop.planner)
+        arm.hover_only = True
+        observation = arm.reset(Scene(id='hover', instruction='Hover above the cube'))
+        self.assertEqual(set(observation.images), {'main', 'left'})
+        tools = run.relative_tools(arm, run.MAX_STEPS)
+        self.assertEqual({tool.name for tool in tools}, {'move_eef_by'})
+        for delta, rotation, phase in (([0, 0, -.01], [0, 0, 0], 'clear_transit'),
+                                       ([0, .01, 0], [0, 0, .01], 'near_object')):
+            arguments = dict(delta_m=delta, rotation_vector_rad=rotation, phase=phase, note='test')
+            result = tools.execute('move_eef_by', json.dumps(arguments), observation)
+            self.assertIn('upward translation', result.error)
+        initial = robot.joints.copy()
+        calls = []
+
+        def respond(request):
+            body = json.loads(request.content)
+            self.assertFalse({'set_gripper', 'move_joints'} & {tool['name'] for tool in body['tools']})
+            calls.append(body)
+            delta = [.01, 0., .005] if len(calls) == 1 else [0., .008, 0.]
+            arguments = dict(delta_m=delta, rotation_vector_rad=[0, 0, 0], phase='clear_transit', note='test')
+            return httpx.Response(200, json={'status': 'completed', 'output': [
+                dict(type='function_call', call_id=str(len(calls)), name='move_eef_by',
+                     arguments=json.dumps(arguments))]})
+
+        with httpx.MockTransport(respond) as transport, patch.object(arm, 'wait_for_next_waypoint'):
+            policy = run.make_policy(transport, arm.pre_check, env={'RHOS_API_KEY': 'mock'}, station=arm)
+            policy.bind(arm.info)
+            policy.reset(arm.scene)
+            for _ in range(2):
+                chunk = policy.act(observation)
+                self.assertTrue(chunk.actions)
+                self.assertIsNone(chunk.terminal)
+                for action in chunk.actions:
+                    observation = arm.step(action).observation
+            self.assertEqual(policy.act(observation).terminal.kind, 'done')
+        self.assertEqual(len(calls), 2)
+        np.testing.assert_array_equal(robot.joints[6:], initial[6:])
+
     def test_relative_trial_exposes_ik_and_gripper_tools_without_calibration(self):
         fixture, robot, _ = synthetic_station(None, side='left')
         arm = run.StationArm(robot, fixture.preview, {'joint_limits': [[-3., 3.]] * 14},

@@ -47,8 +47,9 @@ class EvidenceJournal:
 
 class PreviewRecorder:
     """Poll existing preview only, including during model waits; never open cameras."""
-    def __init__(self, preview, journal, hz=5):
+    def __init__(self, preview, journal, hz=5, *, views=('main', 'left', 'right')):
         self.preview, self.journal, self.hz = preview, journal, hz
+        self.views = views
         self.stop_event = threading.Event()
         self.thread = threading.Thread(target=self._run, name='replay-preview', daemon=True)
         self.error = None
@@ -59,7 +60,7 @@ class PreviewRecorder:
         self.thread.start()
 
     def capture(self):
-        for view in ('main', 'left', 'right'):
+        for view in self.views:
             frame = self.preview.frame(view, 1.)
             raw, wall, mono = frame[:3]
             metadata = frame[3] if len(frame) > 3 else {}

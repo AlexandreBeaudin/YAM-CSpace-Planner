@@ -1,0 +1,15 @@
+Move the open left gripper toward a hover over the pink cube. Keep the right
+arm parked. Use the full overhead image for the route and the left wrist
+image for alignment. Use the rough table layout only as a direction and
+distance hint. Compare the images and measured arm pose after the approach.
+
+Use the translation field and directions described by move_eef_by. Make up to
+two horizontal or upward moves. When the cube is outside the wrist view, use
+the overhead view to approach and check the wrist view again. Use the second
+move to finish the approach if the new views support it. When the tool allows
+rotation, combine an approach, a lift, and a wrist turn toward a downward
+grasp in clear transit with room for the full arm and wrist sweep.
+Keep the gripper open.
+If the full turn is outside the motion limits, use a partial turn during
+the approach. Stop if the route is unclear. End above the cube without
+descending, grasping, or moving to X.

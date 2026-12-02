@@ -80,23 +80,32 @@ class PreviewClient:
         )
         self.prefix = None
 
-    def get(self, path, timeout_s, maximum):
+    def get(self, path, timeout_s, maximum, *, retry_unavailable=False):
         request = urllib.request.Request(
             self.base + path, headers={"X-YAM-Preview": "1"}, method="GET"
         )
-        try:
-            with self.opener.open(request, timeout=timeout_s) as response:
-                body = response.read(maximum + 1)
-                received = (time.time_ns(), time.monotonic_ns())
-                content_type = response.headers.get_content_type()
-                if len(body) > maximum:
-                    raise ValueError("preview response exceeds byte bound")
-                return body, content_type, *received
-        except urllib.error.HTTPError as exc:
-            # Do not log the capability-bearing preview URL/token.
-            raise RuntimeError(f"preview HTTP {exc.code}; source unavailable") from None
-        except (urllib.error.URLError, TimeoutError, OSError):
-            raise RuntimeError("preview unavailable or timed out on local loopback") from None
+        deadline = time.monotonic() + timeout_s
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("preview frame unavailable before deadline")
+            try:
+                with self.opener.open(request, timeout=remaining) as response:
+                    body = response.read(maximum + 1)
+                    received = (time.time_ns(), time.monotonic_ns())
+                    content_type = response.headers.get_content_type()
+                    if len(body) > maximum:
+                        raise ValueError("preview response exceeds byte bound")
+                    return body, content_type, *received
+            except urllib.error.HTTPError as exc:
+                # The preview encoder starts on demand and can briefly return 503.
+                if retry_unavailable and exc.code == 503:
+                    exc.close()
+                    time.sleep(min(.04, max(0., deadline - time.monotonic())))
+                    continue
+                raise RuntimeError(f"preview HTTP {exc.code}; source unavailable") from None
+            except (urllib.error.URLError, TimeoutError, OSError):
+                raise RuntimeError("preview unavailable or timed out on local loopback") from None
 
     def bootstrap(self, timeout_s):
         raw, kind, *_ = self.get("/preview-session", timeout_s, 4096)
@@ -110,7 +119,11 @@ class PreviewClient:
     def frame(self, view, timeout_s):
         if view not in ("main", "left", "right") or self.prefix is None:
             raise ValueError("unverified camera route")
-        body, kind, wall, mono = self.get(self.prefix + "frame/" + view, timeout_s, 5_000_000)
+        try:
+            body, kind, wall, mono = self.get(self.prefix + "frame/" + view, timeout_s, 5_000_000,
+                                             retry_unavailable=True)
+        except RuntimeError as exc:
+            raise RuntimeError(f"{view} camera: {exc}") from None
         if (
             kind != "image/jpeg"
             or not body.startswith(b"\xff\xd8")
