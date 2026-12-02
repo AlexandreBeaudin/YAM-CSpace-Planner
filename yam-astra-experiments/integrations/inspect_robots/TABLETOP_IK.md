@@ -1,5 +1,21 @@
 # Foam-block pick-and-place on rhos-nuc-3
 
+## Pick and place from one tool call
+
+`sim_tabletop_pose.py --one-shot --obstacle-demo detour --output NEW_DIRECTORY`
+runs a scripted overhead-camera scene with a fixture blocking the direct
+transfer. Use `--obstacle-demo direct` to reproduce the blocked transfer.
+Each run writes a report and replay. The simulator's checker uses simplified
+geometry for the gripper and held cube.
+
+The station runner accepts `--task tabletop-pose --one-shot` with the calibrated
+pose files below. A station checker must support the complete segmented path
+and candidate transfer paths tagged `segment=transfer_cube` with the grasp
+position and the carried cube geometry. The same module must provide
+`verify_pickup(observation)` and `verify_placement(observation)`. They receive
+fresh observations after the lift and retreat and must return `True` only
+when the cube is visibly held or placed, respectively.
+
 Use these commands from the root of the Astra experiment checkout. The local
 `profiles/shurui-mcap.yaml` points to the station's existing setup and safety
 daemon source. Its left and right channels are `can_yam_l` and `can_yam_r`.

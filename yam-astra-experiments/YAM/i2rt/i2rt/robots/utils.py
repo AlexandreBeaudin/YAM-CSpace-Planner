@@ -202,7 +202,7 @@ def combine_arm_and_gripper_xml(
             10 elements: [ipos(3), quat(4), diaginertia(3)].
 
     Returns:
-        Path to the combined XML file written to /tmp/.
+        Path to the combined XML file in the process's temporary directory.
     """
     arm_path = arm_type.get_xml_path()
     gripper_path = gripper_type.get_xml_path()
@@ -328,9 +328,8 @@ def combine_arm_and_gripper_xml(
                 diagin = " ".join(str(float(x)) for x in arr[-3:])
                 inertial.set("diaginertia", diagin)
 
-    # write combined xml to /tmp/ and return filepath
     out_path = tempfile.NamedTemporaryFile(
-        suffix=".xml", prefix=f"i2rt_{arm_type.value}_{gripper_type.value}_", delete=False, dir="/tmp"
+        suffix=".xml", prefix=f"i2rt_{arm_type.value}_{gripper_type.value}_", delete=False
     ).name
     arm_tree.write(out_path, encoding="utf-8", xml_declaration=True)
     return out_path

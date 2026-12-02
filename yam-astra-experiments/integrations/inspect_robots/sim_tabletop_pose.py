@@ -11,6 +11,7 @@ import time
 import astra_run as run  # Sets up the vendored policy and tool imports.
 import httpx
 import numpy as np
+from PIL import Image
 
 from cspace_transit import plan_transit
 from demo import offline_only
@@ -19,7 +20,7 @@ from sim_tabletop_render import IMAGE_CENTER, SIZE, WorkcellRenderer, image_poin
 
 
 MODEL = 'gpt-6.2-astra'
-MOTION_TOOLS = {'move_gripper_to_pose', 'set_gripper'}
+MOTION_TOOLS = {'move_gripper_to_pose', 'set_gripper', 'pick_and_place'}
 BLOCK_SIZE = .06
 GRASP_TOLERANCE_M = .012
 
@@ -112,6 +113,10 @@ class TabletopSimulation:
         """Check sampled tool clearance and the simplified carried cube envelope."""
         offset = self.offset
         attachment = self.attachment_rotation
+        if context.get('segment') == 'transfer_cube':
+            _, rotation = self.planner.fk(path[0])
+            offset = rotation.T @ (self.block - np.asarray(context['pickup_position_m']))
+            attachment = rotation.T @ self.block_rotation
         # Provisional simulation geometry. The fixture test covers the gripper
         # proxy and carried cube. A station checker must cover the entire arm.
         def fixture_hit(center, half_extent):
@@ -138,9 +143,12 @@ class TabletopSimulation:
                     return False
                 if opening >= .5:
                     offset = None
-            elif previous_opening >= .5 > opening and np.linalg.norm(position - self.block) <= GRASP_TOLERANCE_M:
-                offset = rotation.T @ (self.block - position)
-                attachment = rotation.T @ self.block_rotation
+            elif previous_opening >= .5 > opening:
+                if np.linalg.norm(position - self.block) <= GRASP_TOLERANCE_M:
+                    offset = rotation.T @ (self.block - position)
+                    attachment = rotation.T @ self.block_rotation
+                elif context.get('action') == 'pick_and_place':
+                    return False
             previous_opening = opening
         return True
 
@@ -202,6 +210,69 @@ class TabletopSimulation:
             yield 'give_up', dict(reason='The cube did not end up centered on X.',
                                   hindsight='This scripted baseline uses fixed targets without visual correction.')
 
+    def scripted_visual_hover(self, correct):
+        transform = np.asarray(self.calibration()['left_base_T_main_optical'])
+        estimated_main = (transform[:3, 3], transform[:3, :3])
+        _, _, project = run.tabletop_projection(self.calibration(), SIZE)
+        image_scale = np.asarray(SIZE) - 1
+        hover_height = .09
+
+        def pink_pixel(view):
+            self.frames.pop(view, None)
+            jpg, _, _ = self.frame(view, 1.)
+            red, green, blue = np.moveaxis(np.asarray(Image.open(BytesIO(jpg)), dtype=float), -1, 0)
+            y, x = np.nonzero((red > 100) & (red > 1.45 * green) & (blue > 1.15 * green))
+            if len(x) < 30:
+                raise ValueError(f'Pink cube is obscured in the {view} image.')
+            return np.array([np.median(x), np.median(y)])
+
+        def hover(point, note):
+            u, v = image_point(point, estimated_main, self.renderer.main_focal) / image_scale
+            return dict(u=float(u), v=float(v), height_m=hover_height, yaw_rad=self.yaw, note=note)
+
+        u, v = pink_pixel('main') / image_scale
+        coarse = project(dict(u=float(u), v=float(v)), BLOCK_SIZE, 'pink cube')
+        coarse[2] = self.table_z + hover_height
+        start_step = self.steps
+        yield 'move_gripper_to_pose', hover(coarse, 'Approach using the biased overhead map.')
+        if self.steps == start_step:
+            yield 'give_up', dict(reason='The coarse hover was rejected.', hindsight='None')
+            return
+        if correct:
+            position, rotation = self.planner.fk(self.get_joint_state()[:7])
+            (eye, axes), focal = self.renderer.camera('left', position, rotation)
+            try:
+                pixel = pink_pixel('left')
+            except ValueError as exc:
+                yield 'give_up', dict(reason=str(exc), hindsight='The coarse hover could not be refined.')
+                return
+            ray = axes @ [*((pixel - IMAGE_CENTER) / focal), 1.]
+            distance = (self.table_z + BLOCK_SIZE - eye[2]) / ray[2]
+            refined = eye + distance * ray
+            refined[2] = coarse[2]
+            if not np.isfinite(refined).all() or distance <= 0 or np.linalg.norm(refined[:2] - position[:2]) > .05:
+                yield 'give_up', dict(reason='Wrist correction falls outside the 50 mm refinement envelope.',
+                                      hindsight='None')
+                return
+            start_step = self.steps
+            yield 'move_gripper_to_pose', hover(refined, 'Refine XY from the fresh wrist image and measured pose.')
+            if self.steps == start_step:
+                yield 'give_up', dict(reason='The visual correction was rejected.', hindsight='None')
+                return
+        yield 'done', dict(summary='Hover complete with open gripper.', hindsight='None')
+
+    def scripted_pick_place(self):
+        def pixel(point):
+            u, v = image_point(point, self.renderer.main, self.renderer.main_focal)
+            return dict(u=u / 639, v=v / 479)
+
+        yield 'pick_and_place', dict(
+            cube=pixel(self.block + [0., 0., BLOCK_SIZE / 2]), destination=pixel(self.goal),
+            cube_height_m=BLOCK_SIZE, pickup_height_m=BLOCK_SIZE / 2,
+            release_height_m=BLOCK_SIZE / 2 + .002, hover_height_m=.09, yaw_rad=self.yaw,
+            note='Pink cube and placement mark visible in the overhead view.')
+        yield 'give_up', dict(reason='The planned pick and place was rejected.', hindsight='None')
+
 
 class FastSimulatedArm(run.StationArm):
     observation_frame_source = 'preview_recording'
@@ -226,7 +297,8 @@ class FastSimulatedArm(run.StationArm):
             search=self.transit_mode == 'detour', seed=self.transit_seed,
             max_steps=max_steps - self.t if max_steps is not None else run.MAX_STEPS)
         self.record(dict(kind='transit_plan', step=self.t, target_position_m=context['position_m'],
-                         carrying_cube=self.preview.offset is not None, **plan.evidence))
+                         carrying_cube=(context.get('segment') == 'transfer_cube'
+                                        or self.preview.offset is not None), **plan.evidence))
         if plan.waypoints is None:
             raise PlanningError('transit rejected: ' + plan.evidence['status'].replace('_', ' '))
         context['transit'] = plan.evidence
@@ -258,6 +330,12 @@ class FastSimulatedArm(run.StationArm):
             sim.approach_errors_mm.append(float(1000 * np.linalg.norm(position[:2] - sim.block[:2])))
         return result
 
+    def verify_pickup(self, observation):
+        return self.preview.lifted and self.preview.offset is not None
+
+    def verify_placement(self, observation):
+        return self.preview.placed_on_x()
+
     def wait_for_next_waypoint(self, started):
         # The shared planner still computes nominal 30 Hz waypoints.
         pass
@@ -279,7 +357,8 @@ class TrialTransport(run.GatewayTransport):
 
 
 def simulate(output, seed, model, use_astra, max_calls, *, layout='classic',
-             overhead_offset_mm=(0., 0.), main_only=False, transit_mode=None):
+             overhead_offset_mm=(0., 0.), main_only=False, transit_mode=None, one_shot=False,
+             visual_hover=None):
     simulator = TabletopSimulation(run.PosePlanner(arm_type='yam_pro'), seed,
                                    layout=layout, overhead_offset_mm=overhead_offset_mm,
                                    obstacle_demo=transit_mode is not None)
@@ -288,9 +367,15 @@ def simulate(output, seed, model, use_astra, max_calls, *, layout='classic',
                            task_id='tabletop-pose', pose_planner=simulator.planner, pose_projection=projection,
                            path_clearance_check=simulator.check_path, main_only=main_only,
                            transit_mode=transit_mode, seed=seed)
+    arm.one_shot_pick_place = one_shot
     spec = run.task_configuration('tabletop-pose', 'left')
     spec['instruction'] += f' The foam cube is {BLOCK_SIZE:g} m tall.'
-    decisions = simulator.scripted_decisions() if not use_astra else None
+    if one_shot:
+        spec['prompt'] = spec['prompt'].with_name('one_shot_prompt.txt')
+    decisions = (simulator.scripted_pick_place() if one_shot else simulator.scripted_decisions()) if not use_astra else None
+    if visual_hover:
+        spec['instruction'] = 'Hover above the pink cube with the left gripper open.'
+        decisions = simulator.scripted_visual_hover(correct=visual_hover == 'corrected')
 
     def scripted_response(request):
         name, args = next(decisions)
@@ -336,6 +421,16 @@ def simulate(output, seed, model, use_astra, max_calls, *, layout='classic',
                   termination_reasons=termination_reasons,
                   four_action_success=bool(completed and done and placed and len(moves) == len(requested_moves) == 4),
                   error=error)
+    if one_shot:
+        report['policy_requests'] = transport.calls
+        report['one_call_success'] = bool(completed and done and placed and
+                                          moves == requested_moves == ['pick_and_place'] and transport.calls == 1)
+    if visual_hover:
+        errors = simulator.approach_errors_mm
+        report['visual_hover'] = dict(
+            mode=visual_hover, xy_errors_mm=errors, open_gripper=bool(simulator.joints[6] >= .95),
+            replies=transport.calls, hover_completed=bool(completed and done and len(errors) ==
+                                                           (2 if visual_hover == 'corrected' else 1)))
     if layout != 'classic' or np.any(simulator.overhead_offset_mm) or main_only:
         report['calibration_experiment'] = dict(
             layout=layout, overhead_offset_mm=simulator.overhead_offset_mm.tolist(),
@@ -367,11 +462,16 @@ def main():
                         help='Withhold the wrist camera from the policy for the comparison run')
     parser.add_argument('--obstacle-demo', choices=('direct', 'detour'),
                         help='Add a fixture and compare direct-only planning with C-space detours')
+    parser.add_argument('--one-shot', action='store_true', help='Plan and execute the task in one tool call')
+    parser.add_argument('--visual-hover', choices=('coarse-only', 'corrected'),
+                        help='Compare scripted open-gripper hovers with and without wrist image refinement')
     parser.add_argument('--max-calls', type=int, default=12)
     parser.add_argument('--output', type=Path, required=True, help='New directory for the report and replay')
     args = parser.parse_args()
     if args.astra and not os.environ.get('RHOS_API_KEY'):
         parser.error('--astra requires RHOS_API_KEY in the environment')
+    if args.visual_hover and (args.astra or args.one_shot or args.main_only):
+        parser.error('--visual-hover requires the scripted pose tools and both camera views')
     if args.max_calls < 1 or args.seed < 0:
         parser.error('max-calls must be positive and seed must be nonnegative')
     if not np.all(np.isfinite(args.overhead_offset_mm)):
@@ -380,8 +480,12 @@ def main():
         parser.error('--output must be a new directory')
     report = simulate(args.output, args.seed, args.model, args.astra, args.max_calls,
                       layout=args.layout, overhead_offset_mm=args.overhead_offset_mm, main_only=args.main_only,
-                      transit_mode=args.obstacle_demo)
+                      transit_mode=args.obstacle_demo, one_shot=args.one_shot, visual_hover=args.visual_hover)
     print(json.dumps(report, indent=2))
+    if args.visual_hover:
+        return 0 if report['visual_hover']['hover_completed'] else 1
+    if args.one_shot:
+        return 0 if report['one_call_success'] else 1
     if 'calibration_experiment' in report or args.obstacle_demo:
         return 0 if report['placed_on_x'] and report['ended_with_done'] and report['evaluation_completed'] else 1
     return 0 if report['four_action_success'] else 1

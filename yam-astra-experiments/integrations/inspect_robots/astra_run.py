@@ -24,7 +24,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 GELLO = ROOT / 'YAM/gello_software'
 sys.path[:0] = [str(HERE / 'vendor/src'), str(HERE / 'vendor-agent/src'),
-               str(HERE / 'runtime-deps'), str(GELLO)]
+               str(HERE / 'runtime-deps'), str(GELLO), str(ROOT / 'YAM/i2rt')]
 
 import httpx
 import numpy as np
@@ -285,6 +285,11 @@ class StationPolicy(LLMAgentPolicy):
                 or tool.name not in {'move_gripper_to_pose', 'set_gripper'}
                 or tool.name in available_goals])
             observation = self.station.decision_observation(observation)
+            if self.station.tabletop_last_action == 'pick_and_place':
+                completed = self.station.verify_placement(observation) is True
+                return ActionChunk(actions=[], terminal=Termination(
+                    'done' if completed else 'give_up',
+                    'Placement verified.' if completed else 'Could not verify block placement.'))
             if self.station.hover_only and self.station.tabletop_last_action in {'move_above_block', 'move_gripper_to_pose'}:
                 return ActionChunk(actions=[], terminal=Termination(
                     'done', 'Hover trajectory ended. Inspect final position and jaw alignment.'))
@@ -766,6 +771,9 @@ class StationArm:
 
     def step(self, action):
         self.check()
+        if action.meta.get('verify_pickup') and self.verify_pickup(self.observe()) is not True:
+            self._approved_path = []
+            raise SafetyAbort('Pickup feedback did not confirm the cube was lifted.')
         sample = self.measured_feedback()  # Recheck source freshness before every dispatch.
         if self.task_id in TABLETOP_TASKS:
             error = self.last[:6] - np.asarray(sample['position'])[:6]
@@ -995,6 +1003,7 @@ def main():
     parser.add_argument('--tabletop-setup', type=Path, help='Local gripper geometry and arm model JSON')
     parser.add_argument('--tabletop-checker', type=Path, help='Local Python module defining check_path(path, context, observation)')
     parser.add_argument('--hover-only', action='store_true', help='End after one calibrated tabletop approach and final observation')
+    parser.add_argument('--one-shot', action='store_true', help='Plan the entire tabletop pick and place from one tool call')
     parser.add_argument('--fixed-orientation-approach', action='store_true',
                         help='Use separate translation and rotation moves for tabletop-relative')
     args = parser.parse_args()
@@ -1002,6 +1011,8 @@ def main():
     pose_projection = pose_planner = calibration = checker = setup = None
     pose_trial = args.task == 'tabletop-pose'
     relative = args.task == 'tabletop-relative'
+    if args.one_shot and (not pose_trial or args.hover_only):
+        parser.error('--one-shot requires --task tabletop-pose and cannot be combined with --hover-only')
     if args.hover_only and args.task not in CALIBRATED_TABLETOP_TASKS:
         parser.error('--hover-only requires --task tabletop-ik or tabletop-pose')
     if args.fixed_orientation_approach and not relative:
@@ -1029,6 +1040,10 @@ def main():
                     checker = checker_module.check_path
                     if not callable(checker):
                         raise ValueError('checker must define a callable check_path(path, context, observation)')
+                    if args.one_shot and not all(callable(getattr(checker_module, name, None))
+                                                 for name in ('verify_pickup', 'verify_placement')):
+                        raise ValueError('one-shot checker must also define verify_pickup(observation) '
+                                         'and verify_placement(observation)')
                 calibration = json.loads(args.tabletop_calibration.read_text())
                 if args.tabletop_extrinsics:
                     calibration = calibration_from_extrinsics(
@@ -1063,6 +1078,9 @@ def main():
     if args.left_channel_confirmed and (active_side != 'left' or args.right_channel_confirmed):
         parser.error('confirm only the channel of the configured active arm')
     spec = task_configuration(args.task, active_side, fixed_orientation_approach=args.fixed_orientation_approach)
+    if args.one_shot:
+        spec.update(prompt=spec['prompt'].with_name('one_shot_prompt.txt'),
+                    output_prefix='pose-pick-place-', title='Foam block pick and place in one tool call')
     if args.hover_only and pose_trial:
         spec.update(output_prefix='pose-hover-', title='Foam block absolute pose hover',
                     instruction=f'Move the open {active_side} gripper above the pink foam block. '
@@ -1099,7 +1117,7 @@ def main():
         calibration_required=args.task in CALIBRATED_TABLETOP_TASKS, grasp_example_required=False,
         active_arm=active_side,
         tabletop_configuration_loaded=calibration is not None,
-        tabletop_checker_loaded=callable(checker),
+        tabletop_checker_loaded=callable(checker), one_shot=args.one_shot,
         channels=channels, attempt_already_consumed=output.exists(),
         credential_present=bool(os.environ.get('RHOS_API_KEY'))), indent=2))
     if not args.check_station and not args.run:
@@ -1142,6 +1160,10 @@ def main():
                          pose_planner=pose_planner, fixed_orientation_approach=args.fixed_orientation_approach,
                          pose_projection=pose_projection, path_clearance_check=checker if pose_trial else None)
         arm.hover_only = args.hover_only
+        if args.one_shot:
+            arm.one_shot_pick_place = True
+            arm.verify_pickup = checker_module.verify_pickup
+            arm.verify_placement = checker_module.verify_placement
         arm.reset(Scene(id='preflight', instruction='Observe only'))
         if resume_state:
             comparison = validate_pose(resume_state, robot.get_joint_state())

@@ -1,0 +1,8 @@
+Use pick_and_place once to move the pink cube to the X. In the full overhead
+image, select the center of the cube's top face and the center of the X on the
+table. Use image fractions between zero and one. Give the cube height and the
+grasp point's pickup, release and travel heights in meters above the table.
+Choose the jaw-closing angle in the active arm's base frame.
+
+The planner generates the approach, grasp, transfer and retreat. If the
+planner rejects the path, report the obstacle or uncertainty.

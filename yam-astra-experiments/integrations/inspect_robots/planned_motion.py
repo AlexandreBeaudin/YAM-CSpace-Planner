@@ -106,6 +106,10 @@ def pose_tool_available(arm):
 
 def goal_tools(arm, max_steps=None):
     projection = arm.pose_projection
+    if projection and getattr(arm, 'one_shot_pick_place', False) and pose_tool_available(arm):
+        from tabletop_pick_place import pick_place_tool
+
+        return ToolLibrary([pick_place_tool(arm, max_steps)])
 
     def execute(args, observation, *, gripper=False):
         arm.check()
